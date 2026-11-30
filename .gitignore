@@ -1,0 +1,42 @@
+# Build outputs — never committed
+dist/
+build/
+*.spec
+!packaging/kithwell.spec
+
+# Runtime data (local SQLite database)
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Node / Capacitor (platform folders are generated in CI: npx cap add android/ios)
+node_modules/
+android/
+ios/
+*.log
+
+# Release signing — the keystore lives OUTSIDE the repo (see
+# ~/workspace/kithwell-signing/README.txt). Never commit it or its base64.
+*.keystore
+*.jks
+*.keystore.properties
+keystore.properties
+
+# Local release artefacts (CI uploads these instead)
+*.AppImage
+*.apk
+*.aab
+*.ipa
+*.dmg
+*.exe
+
+# macOS / Windows / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
