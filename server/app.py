@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -24,8 +25,14 @@ from server.security.rate_limiter import SlidingWindowRateLimiter
 from server.security.sanitizer import check_json_limits, safe_path, sanitize_string
 
 ROOT = Path(__file__).resolve().parent.parent
+if getattr(sys, "frozen", False):
+    # PyInstaller one-file build: bundled data (web/, tokens/) is
+    # extracted to sys._MEIPASS; user data must NOT live there.
+    ROOT = Path(getattr(sys, "_MEIPASS"))
+    DATA_DIR = Path.home() / ".kithwell" / "data"
+else:
+    DATA_DIR = ROOT / "data"
 WEB_ROOT = ROOT / "web"
-DATA_DIR = ROOT / "data"
 DB_PATH = DATA_DIR / "kithwell.db"
 FSA_CAP_CENTS = 750_000  # 2026 Dependent Care FSA cap: $7,500
 

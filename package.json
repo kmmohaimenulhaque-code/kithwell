@@ -1,0 +1,15 @@
+{
+  "description": "Kithwell \u2014 local-first family caregiving OS. Capacitor shell around the web PWA in web/.",
+  "devDependencies": {
+    "@capacitor/cli": "^7.6.0",
+    "@capacitor/core": "^7.6.0"
+  },
+  "name": "kithwell",
+  "private": true,
+  "scripts": {
+    "cap:android": "npx cap add android && npx cap sync",
+    "cap:ios": "npx cap add ios && npx cap sync",
+    "cap:sync": "npx cap sync"
+  },
+  "version": "0.1.0"
+}

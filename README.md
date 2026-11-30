@@ -20,6 +20,18 @@ Open **http://127.0.0.1:8765** in your browser.
 python3 scripts/security_audit.py
 ```
 
+## Releases (Android, Linux AppImage, Windows, macOS, iOS)
+
+Releases are published from version tags only (`git tag v0.1.0 && git push origin v0.1.0`) — a push to `main` never creates one. See `DEPLOY.md` for the full list.
+
+- **Linux:** `Kithwell-<version>-x86_64.AppImage` and a PyInstaller binary / `.tar.gz`
+- **Windows:** `Kithwell-<version>-windows-x64.exe` (+ `.zip`)
+- **macOS:** `Kithwell-<version>-macos-arm64.app.zip` (+ `.dmg` when built) — not code-signed/notarised
+- **Android:** signed `.aab` + `.apk` when the `ANDROID_KEYSTORE_*` secrets are configured, otherwise `*-unsigned.*` (sideload only, not for Google Play). The release keystore is kept **outside the repo** — see `DEPLOY.md` and `packaging/README.md`.
+- **iOS:** `Kithwell-<version>-ios-unsigned.ipa` — **unsigned, will NOT install on a real iPhone**; a signed IPA needs the maintainer's Apple Developer certificate and provisioning profile.
+
+Desktop builds come from `packaging/kithwell.spec` (PyInstaller, one-file); mobile builds are Capacitor shells (`com.kithwell.app`) wrapping the `web/` PWA. Every release also ships `SHA256SUMS.txt` and a HMAC-signed `release-manifest.json`.
+
 ## Implemented Modules & Security Controls
 
 1. **Dual-Persona Sanctuary Interface**: Instant toggle between **Care Circle Command Center** and **Senior Dignity Mode** (`>=60px` touch targets, `16px` buffers, one primary action per screen, Web Speech voice readout).

@@ -1,0 +1,10 @@
+{
+  "appId": "com.kithwell.app",
+  "appName": "Kithwell",
+  "backgroundColor": "#f8f8f2",
+  "server": {
+    "androidScheme": "https"
+  },
+  "version": "0.1.0",
+  "webDir": "web"
+}
