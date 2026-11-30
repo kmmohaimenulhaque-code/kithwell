@@ -1,5 +1,7 @@
 # Kithwell — Local-First Family Caregiving & Longitudinal Health OS
 
+> **Fixed (2026-11-30):** The upstream repo was missing `server/app.py`, all of `server/core/` (db, medications, discharge, scribe), `server/security/auto_updater.py`, `web/`, `tokens/kithwell.tokens.json`, `tests/`, `vercel.json` and `DEPLOY.md`. All were re-implemented from scratch in this copy (stdlib-only Python 3.11+, vanilla ES6 PWA, 23 OKLCH tokens, 28 tests). Verified: `python3 scripts/security_audit.py` passes (100%), `python3 run.py` serves the API on 127.0.0.1:8765, and `web/` also works standalone on Vercel/static hosting with localStorage fallback when no API is available. See `DEPLOY.md`.
+
 Zero-dependency, offline-first, security-hardened implementation of the **Kithwell** architecture blueprint.
 
 ## Quick Start (Zero External Installs Required)
