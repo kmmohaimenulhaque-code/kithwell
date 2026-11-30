@@ -1,10 +1,38 @@
-name: Kithwell Security Audit & Auto-Release
+# Kithwell Security Audit & Multi-Platform Release
+#
+# - security-and-test runs on every push, pull request and tag.
+# - Release builds run ONLY on version tags (v*) and on manual dispatch.
+#   A push to main never creates a GitHub Release.
+# - Desktop: PyInstaller one-file builds (Linux / Windows / macOS).
+# - Linux AppImage: built from the PyInstaller binary with appimagetool.
+# - Android: Capacitor shell (com.kithwell.app), AAB + APK. Signed only
+#   when the ANDROID_KEYSTORE_* secrets are configured; otherwise the
+#   build is unsigned and the assets are named *-unsigned.* — the job
+#   does not fail for missing secrets.
+# - iOS: Capacitor shell, xcodebuild archive with CODE_SIGNING_ALLOWED=NO.
+#   The .ipa is UNSIGNED and will NOT install on a real iPhone without
+#   an Apple Developer certificate / provisioning profile. A signed IPA
+#   needs the maintainer's Apple Developer account; it cannot be made
+#   in this workflow. The iOS job never fails the release.
+# - Android signing keystore: see ~/workspace/kithwell-signing/README.txt
+#   (kept OUT of the repo). Secrets needed in the repo:
+#   ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD,
+#   ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD.
+
+name: Kithwell Security Audit & Multi-Platform Release
 
 on:
   push:
     branches: [main, master]
     tags: ["v*"]
+  pull_request:
+    branches: [main, master]
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (without the leading v)"
+        required: true
+        default: "0.1.0"
 
 permissions:
   contents: read
@@ -13,7 +41,12 @@ concurrency:
   group: kithwell-release-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  PYTHON_VERSION: "3.11"
+  NODE_VERSION: "20"
+
 jobs:
+  # ---------------------------------------------------------------- audit
   security-and-test:
     name: Security Audit & Automated Tests
     runs-on: ubuntu-latest
@@ -24,12 +57,12 @@ jobs:
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Set up Node.js 20
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: ${{ env.NODE_VERSION }}
 
       - name: Verify frontend JavaScript syntax
         run: |
@@ -39,12 +72,53 @@ jobs:
       - name: Run static and dynamic security audit
         run: python3 scripts/security_audit.py
 
-  build-and-release:
-    name: Build Signed Assets & Publish GitHub Release
-    needs: security-and-test
+  # ------------------------------------------------------- version helper
+  # One place that resolves the release version/tag for every build job.
+  prepare:
+    name: Resolve release version
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - name: Resolve version and tag
+        id: resolve
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${{ github.event.inputs.version }}"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Release version: $VERSION (tag v$VERSION)"
+
+  # ---------------------------------------------------------- desktop build
+  build-desktop:
+    name: Desktop (${{ matrix.os }})
+    needs: [security-and-test, prepare]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+            binary: kithwell
+            archive: tar
+          - os: windows-latest
+            platform: windows
+            binary: kithwell.exe
+            archive: zip
+          - os: macos-latest
+            platform: macos
+            binary: kithwell
+            archive: appzip
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      KITHWELL_VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -52,12 +126,376 @@ jobs:
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ env.PYTHON_VERSION }}
 
-      - name: Build release archives, SHA-256 sums, and update manifest
+      - name: Install PyInstaller
+        run: python3 -m pip install --upgrade pip pyinstaller
+
+      - name: Build one-file binary
+        run: pyinstaller packaging/kithwell.spec
+
+      - name: Smoke test the binary (Linux/macOS)
+        if: runner.os != 'Windows'
+        run: |
+          BIN="dist/kithwell"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            BIN="dist/Kithwell.app/Contents/MacOS/kithwell"
+          fi
+          test -x "$BIN"
+          PORT=8766 "$BIN" > /tmp/kithwell-smoke.log 2>&1 &
+          PID=$!
+          trap 'kill $PID 2>/dev/null || true' EXIT
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            if curl -fsS http://127.0.0.1:8766/api/health | grep -q '"status": "ok"'; then
+              echo "Smoke test passed: /api/health ok"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Smoke test FAILED — server log:"; cat /tmp/kithwell-smoke.log
+          exit 1
+
+      - name: Smoke test the binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:PORT = "8766"
+          $proc = Start-Process -FilePath "dist\kithwell.exe" -PassThru
+          try {
+            $ok = $false
+            for ($i = 0; $i -lt 10; $i++) {
+              try {
+                $r = Invoke-RestMethod -Uri "http://127.0.0.1:8766/api/health" -TimeoutSec 2
+                if ($r.status -eq "ok") { $ok = $true; break }
+              } catch { Start-Sleep -Seconds 1 }
+            }
+            if (-not $ok) { throw "Smoke test FAILED: /api/health did not respond" }
+            Write-Host "Smoke test passed: /api/health ok"
+          } finally { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+
+      - name: Package Linux binary (.tar.gz)
+        if: matrix.platform == 'linux'
+        run: |
+          tar -czf "Kithwell-${VERSION}-linux-x86_64.tar.gz" -C dist kithwell
+          cp dist/kithwell "Kithwell-${VERSION}-linux-x86_64"
+          ls -la Kithwell-${VERSION}-linux-x86_64*
+
+      - name: Package Windows binary (.zip)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          Copy-Item dist\kithwell.exe "Kithwell-${env:VERSION}-windows-x64.exe"
+          Compress-Archive -Path dist\kithwell.exe -DestinationPath "Kithwell-${env:VERSION}-windows-x64.zip"
+          Get-ChildItem Kithwell-*
+
+      - name: Package macOS app (.app.zip + .dmg if possible)
+        if: matrix.platform == 'macos'
+        run: |
+          zip -r -y "Kithwell-${VERSION}-macos-arm64.app.zip" dist/Kithwell.app
+          # .dmg is best-effort: do not fail the job if hdiutil fails.
+          hdiutil create -volname "Kithwell ${VERSION}" -srcfolder dist/Kithwell.app \
+            -ov -format UDZO "Kithwell-${VERSION}-macos-arm64.dmg" || echo "::warning::dmg creation failed, continuing without .dmg"
+          ls -la Kithwell-${VERSION}-macos-arm64*
+
+      - name: Upload desktop artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kithwell-desktop-${{ matrix.platform }}
+          path: |
+            Kithwell-${{ env.VERSION }}-linux-x86_64
+            Kithwell-${{ env.VERSION }}-linux-x86_64.tar.gz
+            Kithwell-${{ env.VERSION }}-windows-x64.exe
+            Kithwell-${{ env.VERSION }}-windows-x64.zip
+            Kithwell-${{ env.VERSION }}-macos-arm64.app.zip
+            Kithwell-${{ env.VERSION }}-macos-arm64.dmg
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # ------------------------------------------------------------ AppImage
+  build-appimage:
+    name: Linux AppImage
+    needs: [security-and-test, prepare]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      KITHWELL_VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install PyInstaller
+        run: python3 -m pip install --upgrade pip pyinstaller
+
+      - name: Build one-file binary
+        run: pyinstaller packaging/kithwell.spec
+
+      - name: Download appimagetool (official AppImageKit release)
+        run: |
+          curl -L -o appimagetool "https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x appimagetool
+
+      - name: Build AppImage
+        run: |
+          rm -rf Kithwell.AppDir
+          mkdir -p Kithwell.AppDir/usr/bin
+          cp dist/kithwell Kithwell.AppDir/usr/bin/kithwell
+          cp web/icon-512.svg Kithwell.AppDir/kithwell.svg
+          cat > Kithwell.AppDir/kithwell.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Kithwell
+          Comment=Local-first family caregiving OS
+          Exec=kithwell
+          Icon=kithwell
+          Categories=Utility;
+          Terminal=false
+          EOF
+          cat > Kithwell.AppDir/AppRun <<'EOF'
+          #!/bin/sh
+          exec "$(dirname "$0")/usr/bin/kithwell" "$@"
+          EOF
+          chmod +x Kithwell.AppDir/AppRun
+          ARCH=x86_64 ./appimagetool Kithwell.AppDir "Kithwell-${VERSION}-x86_64.AppImage"
+          chmod +x "Kithwell-${VERSION}-x86_64.AppImage"
+          tar -czf "Kithwell-${VERSION}-linux-x86_64.tar.gz" -C dist kithwell
+          ls -la Kithwell-${VERSION}-*
+
+      - name: Upload AppImage artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kithwell-appimage
+          path: |
+            Kithwell-${{ env.VERSION }}-x86_64.AppImage
+            Kithwell-${{ env.VERSION }}-linux-x86_64.tar.gz
+          retention-days: 30
+
+  # ------------------------------------------------------------- Android
+  build-android:
+    name: Android (AAB + APK)
+    needs: [security-and-test, prepare]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install JS dependencies
+        run: npm ci
+
+      - name: Add Android platform and sync web assets
+        run: |
+          npx cap add android
+          npx cap sync
+
+      - name: Check for signing secrets
+        id: signing
+        run: |
+          if [ -n "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" ] && [ -n "${{ secrets.ANDROID_KEYSTORE_PASSWORD }}" ] && [ -n "${{ secrets.ANDROID_KEY_ALIAS }}" ] && [ -n "${{ secrets.ANDROID_KEY_PASSWORD }}" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Android signing secrets are NOT configured — building UNSIGNED AAB/APK. Set ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD to ship signed builds."
+          fi
+
+      - name: Decode keystore and wire release signing (signed path only)
+        if: steps.signing.outputs.present == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 --decode > android/app/kithwell-release.keystore
+          cat > android/keystore.properties <<EOF
+          storeFile=kithwell-release.keystore
+          storePassword=$KEYSTORE_PASSWORD
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASSWORD
+          EOF
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("android/app/build.gradle")
+          text = p.read_text()
+          if "kithwellReleaseSigning" not in text:
+              signing = (
+                  "    signingConfigs {\n"
+                  "        kithwellRelease {\n"
+                  "            def props = new Properties()\n"
+                  "            props.load(new FileInputStream(new File(rootProject.file(\"keystore.properties\"))))\n"
+                  "            storeFile file(props['storeFile'])\n"
+                  "            storePassword props['storePassword']\n"
+                  "            keyAlias props['keyAlias']\n"
+                  "            keyPassword props['keyPassword']\n"
+                  "        }\n"
+                  "    }\n"
+              )
+              text = text.replace("    buildTypes {", signing + "    buildTypes {", 1)
+              text = text.replace(
+                  "            signingConfig signingConfigs.debug",
+                  "            signingConfig signingConfigs.kithwellRelease",
+                  1,
+              )
+              p.write_text(text)
+          print("Release signing config wired.")
+          PYEOF
+
+      - name: Build release AAB + APK (signed path)
+        if: steps.signing.outputs.present == 'true'
+        run: |
+          cd android
+          ./gradlew bundleRelease assembleRelease
+          ls -la app/build/outputs/bundle/release/ app/build/outputs/apk/release/
+
+      - name: Build unsigned AAB + APK (no secrets — do not fail)
+        if: steps.signing.outputs.present == 'false'
+        run: |
+          cd android
+          # Without a release signing config Gradle cannot validate signing;
+          # skip that validation so it produces unsigned outputs instead.
+          ./gradlew bundleRelease assembleRelease -x validateSigningRelease || ./gradlew assembleRelease -x validateSigningRelease
+          ls -la app/build/outputs/bundle/release/ app/build/outputs/apk/release/ || true
+
+      - name: Rename Android outputs
+        run: |
+          set +e
+          if [ "${{ steps.signing.outputs.present }}" = "true" ]; then
+            SUFFIX="release"
+          else
+            SUFFIX="unsigned"
+          fi
+          AAB=$(find android/app/build/outputs/bundle -name "*.aab" | head -n 1)
+          APK=$(find android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          [ -n "$AAB" ] && cp "$AAB" "Kithwell-${VERSION}-android-${SUFFIX}.aab"
+          [ -n "$APK" ] && cp "$APK" "Kithwell-${VERSION}-android-${SUFFIX}.apk"
+          ls -la Kithwell-${VERSION}-android-* || echo "::warning::No Android outputs were produced."
+          set -e
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kithwell-android
+          path: |
+            Kithwell-${{ env.VERSION }}-android-release.aab
+            Kithwell-${{ env.VERSION }}-android-release.apk
+            Kithwell-${{ env.VERSION }}-android-unsigned.aab
+            Kithwell-${{ env.VERSION }}-android-unsigned.apk
+          if-no-files-found: warn
+          retention-days: 30
+
+  # ----------------------------------------------------------------- iOS
+  build-ios:
+    name: iOS (unsigned .ipa)
+    needs: [security-and-test, prepare]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install JS dependencies
+        run: npm ci
+
+      - name: Add iOS platform and sync web assets
+        run: |
+          npx cap add ios
+          npx cap sync
+
+      - name: Archive without code signing (unsigned .ipa)
+        id: ipa
+        run: |
+          echo "::warning::This .ipa is UNSIGNED and will NOT install on a real iPhone. A signed IPA needs an Apple Developer certificate and provisioning profile, which are not available in this workflow."
+          set +e
+          xcodebuild -workspace ios/App/App.xcworkspace -scheme App \
+            -configuration Release -sdk iphoneos \
+            -archivePath build/App.xcarchive archive \
+            CODE_SIGNING_ALLOWED=NO
+          ARCHIVE_OK=$?
+          APP_PATH="build/App.xcarchive/Products/Applications/App.app"
+          if [ $ARCHIVE_OK -eq 0 ] && [ -d "$APP_PATH" ]; then
+            rm -rf Payload "Kithwell-${VERSION}-ios-unsigned.ipa"
+            mkdir Payload
+            cp -r "$APP_PATH" Payload/
+            # Capacitor builds the app as App.app; rename it for clarity.
+            mv Payload/App.app Payload/Kithwell.app
+            zip -r -y "Kithwell-${VERSION}-ios-unsigned.ipa" Payload
+            rm -rf Payload
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            ls -la "Kithwell-${VERSION}-ios-unsigned.ipa"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::iOS archive failed (exit $ARCHIVE_OK) — continuing without an .ipa."
+          fi
+          set -e
+          # Never fail the release because of iOS.
+          exit 0
+
+      - name: Upload iOS artifact
+        if: steps.ipa.outputs.exists == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: kithwell-ios
+          path: Kithwell-${{ env.VERSION }}-ios-unsigned.ipa
+          retention-days: 30
+
+  # ---------------------------------------------------------- publish
+  publish-release:
+    name: Publish GitHub Release
+    needs: [prepare, build-desktop, build-appimage, build-android, build-ios]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Build universal source archive, checksums and manifest
         id: package
         run: |
-          python3 - << 'EOF'
+          python3 - <<'PYEOF'
           import hashlib
           import json
           import os
@@ -70,27 +508,27 @@ jobs:
           root = Path(".")
           dist = root / "dist"
           dist.mkdir(exist_ok=True)
+          assets = root / "release-assets"
 
-          ref_name = os.environ.get("GITHUB_REF_NAME", "")
-          tag = ref_name if ref_name.startswith("v") else f"v{APP_VERSION}"
-          version = tag.lstrip("v")
+          version = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          signed_android = any(p.name.endswith("-android-release.aab") for p in assets.rglob("*"))
+          ios_present = any(p.name.endswith("-ios-unsigned.ipa") for p in assets.rglob("*"))
 
-          exclude_dirs = {".git", "dist", "data", "__pycache__"}
+          # Universal source archive (same as the old release, plus packaging).
+          exclude_dirs = {".git", "dist", "data", "__pycache__", "node_modules", "android", "ios", "build"}
           files = [
               p for p in sorted(root.rglob("*"))
               if p.is_file() and not (set(p.parts) & exclude_dirs)
+              and not str(p).startswith("release-assets")
+              and not str(p).startswith("dist/")
           ]
-
           zip_path = dist / f"kithwell-{tag}-universal.zip"
           with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
               for p in files:
                   zf.write(p, Path("kithwell") / p)
 
-          tar_path = dist / f"kithwell-{tag}-linux-macos.tar.gz"
-          with tarfile.open(tar_path, "w:gz") as tf:
-              for p in files:
-                  tf.add(p, arcname=str(Path("kithwell") / p))
-
+          # Checksums over every release asset.
           def sha256_file(path: Path) -> str:
               h = hashlib.sha256()
               with path.open("rb") as fh:
@@ -98,55 +536,77 @@ jobs:
                       h.update(chunk)
               return h.hexdigest()
 
-          zip_sha = sha256_file(zip_path)
-          tar_sha = sha256_file(tar_path)
-
+          all_assets = sorted([zip_path] + [p for p in assets.rglob("*") if p.is_file()])
+          sums_lines = [f"{sha256_file(p)}  {p.name}" for p in all_assets]
           sums_path = dist / "SHA256SUMS.txt"
-          sums_path.write_text(
-              f"{zip_sha}  {zip_path.name}\n{tar_sha}  {tar_path.name}\n",
-              encoding="utf-8",
-          )
+          sums_path.write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
 
           manifest = {
               "version": version,
               "channel": "stable",
-              "sha256": zip_sha,
+              "sha256": sha256_file(zip_path),
               "released_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "notes": f"Automated verified Kithwell {tag} release.",
+              "assets": [p.name for p in all_assets],
+              "android_signed": signed_android,
+              "ios_unsigned": ios_present,
           }
-          manifest["signature"] = sign_manifest(manifest)
+          manifest = sign_manifest(manifest)
           manifest_path = dist / "release-manifest.json"
           manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
-          gh_out = os.environ.get("GITHUB_OUTPUT")
-          if gh_out:
-              with open(gh_out, "a", encoding="utf-8") as fh:
-                  fh.write(f"tag={tag}\n")
-                  fh.write(f"zip_asset={zip_path}\n")
-                  fh.write(f"tar_asset={tar_path}\n")
-                  fh.write(f"sums_asset={sums_path}\n")
-                  fh.write(f"manifest_asset={manifest_path}\n")
-          print(f"Prepared release assets for {tag}")
-          EOF
+          notes_lines = [
+              f"# Kithwell {tag}",
+              "",
+              "Local-first family caregiving OS — medications, discharge diff, visit scribe, I-PASS handoff, FSA ledger and FHIR/Markdown/CSV export.",
+              "",
+              "## Assets",
+              "",
+              "- **Linux:** `Kithwell-<version>-x86_64.AppImage` (run anywhere, `chmod +x` first) and `Kithwell-<version>-linux-x86_64.tar.gz` / plain binary. Open http://127.0.0.1:8765 after starting it.",
+              "- **Windows:** `Kithwell-<version>-windows-x64.exe` (or the `.zip`). Double-click, then open http://127.0.0.1:8765.",
+              "- **macOS:** `Kithwell-<version>-macos-arm64.app.zip` (`.dmg` included when built). The app is not code-signed/notarised — right-click → Open on first launch.",
+              "- **Android:** `Kithwell-<version>-android-release.aab` + `.apk` when signed, otherwise `Kithwell-<version>-android-unsigned.aab` + `.apk`.",
+              "- **iOS:** `Kithwell-<version>-ios-unsigned.ipa` when built (see below).",
+              "- **Source:** `kithwell-<tag>-universal.zip` plus `SHA256SUMS.txt` and `release-manifest.json` (HMAC-signed).",
+              "",
+              "## Signing status",
+              "",
+          ]
+          if signed_android:
+              notes_lines.append("- Android AAB/APK are **signed** with the release keystore.")
+          else:
+              notes_lines.append("- Android AAB/APK are **UNSIGNED** — the signing secrets were not configured. They install on a device only via sideloading/developer tooling and cannot be published to Google Play. See DEPLOY.md for the secret names.")
+          if ios_present:
+              notes_lines.append("- iOS .ipa is **UNSIGNED** and will NOT install on a real iPhone. A signed IPA needs an Apple Developer certificate and provisioning profile, which are not available in this workflow.")
+          else:
+              notes_lines.append("- No iOS .ipa was produced in this run (the unsigned archive step did not complete).")
+          notes_lines += [
+              "",
+              "Kithwell is not medical advice and does not replace a clinician or pharmacist.",
+              "",
+          ]
+          (root / "RELEASE_NOTES.md").write_text("\n".join(notes_lines), encoding="utf-8")
+          print("Assets:")
+          for p in all_assets:
+              print(" -", p.name)
+          PYEOF
 
       - name: Create or update GitHub Release with assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.package.outputs.tag }}
+          TAG: ${{ env.TAG }}
         run: |
+          ASSETS="dist/kithwell-${TAG}-universal.zip dist/SHA256SUMS.txt dist/release-manifest.json"
+          for f in release-assets/*; do
+            [ -f "$f" ] && ASSETS="$ASSETS $f"
+          done
+          echo "Uploading: $ASSETS"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              "${{ steps.package.outputs.zip_asset }}" \
-              "${{ steps.package.outputs.tar_asset }}" \
-              "${{ steps.package.outputs.sums_asset }}" \
-              "${{ steps.package.outputs.manifest_asset }}" \
-              --clobber
+            # shellcheck disable=SC2086
+            gh release upload "$TAG" $ASSETS --clobber
           else
-            gh release create "$TAG" \
-              "${{ steps.package.outputs.zip_asset }}" \
-              "${{ steps.package.outputs.tar_asset }}" \
-              "${{ steps.package.outputs.sums_asset }}" \
-              "${{ steps.package.outputs.manifest_asset }}" \
+            # shellcheck disable=SC2086
+            gh release create "$TAG" $ASSETS \
               --title "Kithwell $TAG" \
-              --notes "Automated verified release of Kithwell Local-First Family Caregiving OS."
+              --notes-file RELEASE_NOTES.md
           fi
